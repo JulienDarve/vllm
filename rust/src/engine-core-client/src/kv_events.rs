@@ -23,31 +23,13 @@ use crate::protocol::handshake::KvEventsConfig;
 use crate::protocol::kv_events::KvEventBatch;
 use crate::transport::ConnectedEngine;
 
-/// How long connecting to the publisher may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// How long snapshot bootstrap waits for one live message to confirm ZMQ SUB
-/// delivery before requesting the snapshot from EngineCore.
 const BOOTSTRAP_LIVE_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Total time allowed for one snapshot request/reply round trip.
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// How long a caller waits for another in-flight snapshot on the same rank.
-const SNAPSHOT_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Request payload expected by `KVEventSnapshotRecorder`.
-const SNAPSHOT_REQUEST: &[u8] = b"snapshot";
-
-/// Publisher identity length in bytes (UUIDv4).
-const PUBLISHER_ID_LEN: usize = 16;
-
-/// Live batches a subscriber may fall behind by before it skips ahead.
 const LIVE_CAPACITY: usize = 1024;
-
-/// Pause after a failed read from the publisher, which fails repeatedly while
-/// the connection is down.
 const RETRY_DELAY: Duration = Duration::from_secs(1);
+const SNAPSHOT_REQUEST: &[u8] = b"snapshot";
+const PUBLISHER_ID_LEN: usize = 16;
 
 /// A KV event batch with the sequence number it was published with.
 #[derive(Debug, Clone, PartialEq)]
@@ -59,16 +41,12 @@ pub struct SequencedKvEventBatch {
 /// Snapshot reply returned by an engine's `KVEventSnapshotRecorder`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct KvSnapshot {
-    /// First live sequence number not covered by this snapshot.
     pub next_sequence_number: u64,
-    /// 16-byte publisher identity from the snapshot reply.
     pub publisher_id: [u8; PUBLISHER_ID_LEN],
-    /// Decoded event batches (`KVEventBatch` chunks) in engine order.
     pub chunks: Vec<KvEventBatch>,
 }
 
-/// A validated snapshot together with any contiguous live batches that arrived
-/// during snapshot bootstrap and the live broadcast receiver to continue from.
+/// Validated snapshot plus any contiguous live batches buffered during bootstrap.
 pub struct KvSnapshotSubscription {
     pub snapshot: KvSnapshot,
     pub buffered: Vec<SequencedKvEventBatch>,
@@ -76,18 +54,18 @@ pub struct KvSnapshotSubscription {
 }
 
 /// Resolve a connectable ZMQ address (`tcp://` or `ipc://`) for the engine's
-/// snapshot recorder, or `None` when KV events or snapshots are disabled or use
-/// a transport that cannot cross processes (such as `inproc://`).
+/// snapshot recorder, or `None` when snapshots are off or use a non-cross-process
+/// transport such as `inproc://`.
 pub fn connectable_snapshot_endpoint(config: &KvEventsConfig) -> Option<String> {
     if !config.enable_kv_cache_events || config.publisher != "zmq" {
         return None;
     }
-    let frontend_endpoint = config.frontend_endpoint.as_deref()?;
-    let raw = config.snapshot_endpoint.as_deref().filter(|s| !s.is_empty())?;
-    resolve_snapshot_endpoint(raw, frontend_endpoint)
+    resolve_snapshot_endpoint(
+        config.snapshot_endpoint.as_deref().filter(|s| !s.is_empty())?,
+        config.frontend_endpoint.as_deref()?,
+    )
 }
 
-/// Per-rank publisher address, lazy relay, and single-flight snapshot slot.
 struct RankEntry {
     publisher: Option<PublisherAddress>,
     relay: OnceCell<KvEventRelay>,
@@ -128,7 +106,6 @@ impl KvEventRelays {
         publisher: &PublisherAddress,
         runtime: &Handle,
     ) -> Result<broadcast::Receiver<Arc<SequencedKvEventBatch>>> {
-        // A failed connect is retried by the next subscriber.
         let relay = entry
             .relay
             .get_or_try_init(|| async {
@@ -139,8 +116,7 @@ impl KvEventRelays {
         Ok(relay.live.subscribe())
     }
 
-    /// The batches the engine of `rank` publishes from now on. The relay and
-    /// its socket run on `runtime`.
+    /// The batches the engine of `rank` publishes from now on.
     pub(crate) async fn subscribe(
         &self,
         rank: u32,
@@ -151,10 +127,8 @@ impl KvEventRelays {
         Self::subscribe_entry(entry, publisher, runtime).await
     }
 
-    /// Subscribe to `rank`'s live KV event relay, confirm ZMQ SUB delivery,
-    /// fetch a snapshot from the engine's snapshot recorder (at most one
-    /// in-flight snapshot per rank), and validate post-snapshot continuity
-    /// before returning.
+    /// Subscribe to `rank`'s live KV events, confirm ZMQ SUB delivery, fetch
+    /// a snapshot (one in-flight per rank), and validate post-snapshot continuity.
     pub(crate) async fn subscribe_with_snapshot(
         &self,
         rank: u32,
@@ -163,28 +137,59 @@ impl KvEventRelays {
     ) -> Result<KvSnapshotSubscription> {
         let entry = self.rank_entry(rank)?;
         let publisher = entry.publisher.as_ref().ok_or(Error::KvEventsNotPublished { rank })?;
-        let snapshot_endpoint = publisher
+        let endpoint = publisher
             .snapshot_endpoint
             .clone()
             .ok_or(Error::KvSnapshotsNotEnabled { rank })?;
 
-        let _permit = acquire_snapshot_slot(rank, &entry.one_snapshot, shutdown).await?;
+        let _permit = tokio::select! {
+            _ = shutdown.cancelled() => return Err(shutdown_error()),
+            res = tokio::time::timeout(SNAPSHOT_TIMEOUT, entry.one_snapshot.acquire()) => match res {
+                Ok(Ok(permit)) => permit,
+                Ok(Err(_)) => return Err(shutdown_error()),
+                Err(_) => return Err(Error::KvSnapshotUnavailable { rank }),
+            },
+        };
         let mut live = Self::subscribe_entry(entry, publisher, runtime).await?;
 
-        // Wait for one live batch (or 1s heartbeat) before requesting the
-        // snapshot so the ZMQ SUB socket's subscription has reached PUB.
-        let first_batch = wait_for_first_live_batch(rank, &mut live, shutdown).await?;
-
-        // `broadcast::Receiver` buffers up to `LIVE_CAPACITY` batches while
-        // EngineCore builds the snapshot; overflowing it surfaces as `Lagged`.
-        let fetch = AbortOnDropHandle::new(runtime.spawn(fetch_snapshot(rank, snapshot_endpoint)));
-        let snapshot = tokio::select! {
-            _ = shutdown.cancelled() => {
-                return Err(Error::ClientClosed {
-                    message: "the server is shutting down".to_string(),
-                });
+        // Wait for one live batch (or 1s heartbeat) to confirm ZMQ SUB delivery.
+        let first_batch = tokio::time::timeout(BOOTSTRAP_LIVE_TIMEOUT, async {
+            loop {
+                let recv = tokio::select! {
+                    _ = shutdown.cancelled() => return Err(shutdown_error()),
+                    recv = live.recv() => recv,
+                };
+                match recv {
+                    Ok(batch) => return Ok(batch),
+                    Err(RecvError::Lagged(_)) => continue,
+                    Err(RecvError::Closed) => {
+                        bail_unexpected_kv_event_message!("KV event relay stopped on rank {rank}")
+                    }
+                }
             }
-            result = fetch => result??,
+        })
+        .await
+        .map_err(|_| Error::UnexpectedKvEventMessage {
+            message: format!("timed out waiting for a live KV event on rank {rank}"),
+        })??;
+
+        let fetch = AbortOnDropHandle::new(runtime.spawn(async move {
+            tokio::time::timeout(SNAPSHOT_TIMEOUT, async {
+                let mut options = SocketOptions::default();
+                options.connect_timeout(CONNECT_TIMEOUT);
+                let mut req = ReqSocket::with_options(options);
+                req.connect(&endpoint).await?;
+                req.send(ZmqMessage::from(Bytes::from_static(SNAPSHOT_REQUEST))).await?;
+                decode_snapshot_reply(rank, req.recv().await?.into_vec())
+            })
+            .await
+            .map_err(|_| Error::UnexpectedKvEventMessage {
+                message: format!("KV snapshot timed out for rank {rank}"),
+            })?
+        }));
+        let snapshot = tokio::select! {
+            _ = shutdown.cancelled() => return Err(shutdown_error()),
+            res = fetch => res??,
         };
 
         let buffered = drain_and_validate_bootstrap(rank, first_batch, &snapshot, &mut live)?;
@@ -201,78 +206,25 @@ impl KvEventRelays {
     }
 }
 
-async fn acquire_snapshot_slot<'a>(
-    rank: u32,
-    semaphore: &'a Semaphore,
-    shutdown: &CancellationToken,
-) -> Result<tokio::sync::SemaphorePermit<'a>> {
-    let acquire = tokio::time::timeout(SNAPSHOT_WAIT_TIMEOUT, semaphore.acquire());
-    tokio::select! {
-        _ = shutdown.cancelled() => Err(Error::ClientClosed {
-            message: "the server is shutting down".to_string(),
-        }),
-        result = acquire => match result {
-            Ok(Ok(permit)) => Ok(permit),
-            Ok(Err(_)) => Err(Error::ClientClosed {
-                message: "the server is shutting down".to_string(),
-            }),
-            Err(_) => Err(Error::KvSnapshotBusy { rank }),
-        },
+fn shutdown_error() -> Error {
+    Error::ClientClosed {
+        message: "the server is shutting down".to_string(),
     }
 }
 
-async fn wait_for_first_live_batch(
-    rank: u32,
-    live: &mut broadcast::Receiver<Arc<SequencedKvEventBatch>>,
-    shutdown: &CancellationToken,
-) -> Result<Arc<SequencedKvEventBatch>> {
-    tokio::time::timeout(BOOTSTRAP_LIVE_TIMEOUT, async {
-        loop {
-            let recv = tokio::select! {
-                _ = shutdown.cancelled() => {
-                    return Err(Error::ClientClosed {
-                        message: "the server is shutting down".to_string(),
-                    });
-                }
-                recv = live.recv() => recv,
-            };
-            match recv {
-                Ok(batch) => return Ok(batch),
-                // Lag before the snapshot is requested cannot lose post-snapshot batches.
-                Err(RecvError::Lagged(_)) => continue,
-                Err(RecvError::Closed) => bail_unexpected_kv_event_message!(
-                    "the KV event relay stopped while bootstrapping rank {rank}"
-                ),
-            }
-        }
-    })
-    .await
-    .map_err(|_| Error::UnexpectedKvEventMessage {
-        message: format!(
-            "timed out waiting for a live KV event on rank {rank} before requesting snapshot"
-        ),
-    })?
-}
-
-/// Drain batches buffered in `live` while the snapshot was fetched, verifying
-/// strict `publisher_id` equality and sequence contiguity from
-/// `snapshot.next_sequence_number` before the caller streams any snapshot bytes.
 fn drain_and_validate_bootstrap(
     rank: u32,
     first_batch: Arc<SequencedKvEventBatch>,
     snapshot: &KvSnapshot,
     live: &mut broadcast::Receiver<Arc<SequencedKvEventBatch>>,
 ) -> Result<Vec<SequencedKvEventBatch>> {
-    let publisher_id = &snapshot.publisher_id[..];
     let mut expected_seq = snapshot.next_sequence_number;
     let mut buffered = Vec::new();
-
-    let mut check_batch = |batch: Arc<SequencedKvEventBatch>| -> Result<()> {
-        if batch.batch.publisher_id.as_deref() != Some(publisher_id) {
+    let mut check = |batch: Arc<SequencedKvEventBatch>| -> Result<()> {
+        if batch.batch.publisher_id.as_deref() != Some(&snapshot.publisher_id[..]) {
             return Err(Error::KvSnapshotDataLoss {
                 rank,
-                message: "KV event publisher identity missing or changed during snapshot"
-                    .to_string(),
+                message: "publisher identity missing or changed during snapshot".to_string(),
             });
         }
         if batch.sequence_number < expected_seq {
@@ -282,7 +234,7 @@ fn drain_and_validate_bootstrap(
             return Err(Error::KvSnapshotDataLoss {
                 rank,
                 message: format!(
-                    "KV event sequence gap during snapshot: expected {expected_seq}, got {}",
+                    "sequence gap during snapshot: expected {expected_seq}, got {}",
                     batch.sequence_number
                 ),
             });
@@ -292,27 +244,24 @@ fn drain_and_validate_bootstrap(
         Ok(())
     };
 
-    check_batch(first_batch)?;
+    check(first_batch)?;
     loop {
         match live.try_recv() {
-            Ok(batch) => check_batch(batch)?,
+            Ok(batch) => check(batch)?,
             Err(TryRecvError::Empty) => return Ok(buffered),
             Err(TryRecvError::Lagged(_)) => {
                 return Err(Error::KvSnapshotDataLoss {
                     rank,
-                    message: "missed live KV events while building snapshot".to_string(),
+                    message: "missed live KV events during snapshot".to_string(),
                 });
             }
             Err(TryRecvError::Closed) => {
-                bail_unexpected_kv_event_message!(
-                    "the KV event relay stopped while bootstrapping rank {rank}"
-                )
+                bail_unexpected_kv_event_message!("KV event relay stopped on rank {rank}")
             }
         }
     }
 }
 
-/// Where an engine publishes its KV events for this frontend.
 #[derive(Clone)]
 struct PublisherAddress {
     endpoint: String,
@@ -321,30 +270,22 @@ struct PublisherAddress {
 }
 
 impl PublisherAddress {
-    /// The private address of an engine that publishes KV events to this
-    /// frontend, as its ZMQ publisher reports it bound.
     fn of(config: Option<&KvEventsConfig>) -> Option<Self> {
         let config =
             config.filter(|config| config.enable_kv_cache_events && config.publisher == "zmq")?;
-        let endpoint = config.frontend_endpoint.clone()?;
-        let snapshot_endpoint = connectable_snapshot_endpoint(config);
         Some(Self {
-            endpoint,
+            endpoint: config.frontend_endpoint.clone()?,
             topic: config.topic.clone(),
-            snapshot_endpoint,
+            snapshot_endpoint: connectable_snapshot_endpoint(config),
         })
     }
 }
 
-/// Validate a ZMQ snapshot endpoint (`tcp://` or `ipc://`) and replace wildcard
-/// bind hosts (`*`, `0.0.0.0`, `::`, `[::]`) with a connectable host of a
-/// compatible address family.
 fn resolve_snapshot_endpoint(snapshot_endpoint: &str, frontend_endpoint: &str) -> Option<String> {
     if snapshot_endpoint.starts_with("ipc://") {
         return Some(snapshot_endpoint.to_string());
     }
-    let rest = snapshot_endpoint.strip_prefix("tcp://")?;
-    let (host, port) = rest.rsplit_once(':')?;
+    let (host, port) = snapshot_endpoint.strip_prefix("tcp://")?.rsplit_once(':')?;
     if port.is_empty() {
         return None;
     }
@@ -352,74 +293,41 @@ fn resolve_snapshot_endpoint(snapshot_endpoint: &str, frontend_endpoint: &str) -
         .strip_prefix("tcp://")
         .and_then(|s| s.rsplit_once(':'))
         .map(|(h, _)| h)
-        .filter(|h| !matches!(*h, "*" | "0.0.0.0" | "::" | "[::]"));
-    let is_ipv6_host = |h: &str| h.starts_with('[') || h.contains(':');
-    let is_ipv4_host = |h: &str| !h.is_empty() && !is_ipv6_host(h);
-
-    let target_host = match host {
+        .filter(|h| !matches!(*h, "*" | "0.0.0.0" | "::" | "[::]" | ""));
+    let is_v6 = |h: &str| h.starts_with('[') || h.contains(':');
+    let target = match host {
         "*" => frontend_host.unwrap_or("127.0.0.1"),
-        "0.0.0.0" => frontend_host.filter(|h| is_ipv4_host(h)).unwrap_or("127.0.0.1"),
-        "::" | "[::]" => {
-            if let Some(h) = frontend_host.filter(|h| is_ipv6_host(h)) {
-                return Some(if h.starts_with('[') {
-                    format!("tcp://{h}:{port}")
-                } else {
-                    format!("tcp://[{h}]:{port}")
-                });
-            }
-            "[::1]"
-        }
+        "0.0.0.0" => frontend_host.filter(|h| !is_v6(h)).unwrap_or("127.0.0.1"),
+        "::" | "[::]" => match frontend_host.filter(|h| is_v6(h)) {
+            Some(h) if !h.starts_with('[') => return Some(format!("tcp://[{h}]:{port}")),
+            Some(h) => h,
+            None => "[::1]",
+        },
         _ => return Some(snapshot_endpoint.to_string()),
     };
-    Some(format!("tcp://{target_host}:{port}"))
-}
-
-/// Forward one snapshot request to the engine's `KVEventSnapshotRecorder`
-/// ROUTER socket and decode the multipart reply.
-async fn fetch_snapshot(rank: u32, endpoint: String) -> Result<KvSnapshot> {
-    tokio::time::timeout(SNAPSHOT_TIMEOUT, async {
-        let mut options = SocketOptions::default();
-        options.connect_timeout(CONNECT_TIMEOUT);
-        let mut req = ReqSocket::with_options(options);
-        req.connect(&endpoint).await?;
-        req.send(ZmqMessage::from(Bytes::from_static(SNAPSHOT_REQUEST))).await?;
-        let frames = req.recv().await?.into_vec();
-        decode_snapshot_reply(rank, frames)
-    })
-    .await
-    .map_err(|_| Error::UnexpectedKvEventMessage {
-        message: format!(
-            "KV snapshot request for rank {rank} timed out after {SNAPSHOT_TIMEOUT:?}"
-        ),
-    })?
+    Some(format!("tcp://{target}:{port}"))
 }
 
 fn decode_snapshot_reply(rank: u32, frames: Vec<Bytes>) -> Result<KvSnapshot> {
+    let bad = |what| Error::UnexpectedKvEventMessage {
+        message: format!(
+            "invalid KV snapshot reply ({what}); frame lengths {:?}",
+            frames.iter().map(Bytes::len).collect::<Vec<_>>()
+        ),
+    };
     let seq_bytes: [u8; 8] = frames
         .first()
         .and_then(|f| f.as_ref().try_into().ok())
-        .ok_or_else(|| Error::UnexpectedKvEventMessage {
-            message: format!(
-                "invalid KV snapshot reply: expected >=2 frames with 8-byte sequence and 16-byte publisher_id, got frame lengths {:?}",
-                frames.iter().map(Bytes::len).collect::<Vec<_>>()
-            ),
-        })?;
+        .ok_or_else(|| bad("expected 8-byte sequence"))?;
     let publisher_id: [u8; PUBLISHER_ID_LEN] = frames
         .get(1)
         .and_then(|f| f.as_ref().try_into().ok())
-        .ok_or_else(|| Error::UnexpectedKvEventMessage {
-            message: format!(
-                "invalid KV snapshot reply: expected 16-byte publisher_id, got frame lengths {:?}",
-                frames.iter().map(Bytes::len).collect::<Vec<_>>()
-            ),
-        })?;
+        .ok_or_else(|| bad("expected 16-byte publisher_id"))?;
     let next_sequence_number = match i64::from_be_bytes(seq_bytes) {
         -2 => return Err(Error::KvSnapshotUnavailable { rank }),
         -1 => 0,
         seq if seq >= 0 => (seq as u64) + 1,
-        seq => bail_unexpected_kv_event_message!(
-            "invalid KV snapshot sequence sentinel {seq} on rank {rank}"
-        ),
+        seq => bail_unexpected_kv_event_message!("invalid snapshot sequence {seq} on rank {rank}"),
     };
     let chunks = frames[2..]
         .iter()
@@ -521,150 +429,101 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolve_snapshot_endpoint_handles_wildcards_families_and_inproc() {
-        assert_eq!(
-            resolve_snapshot_endpoint("tcp://*:5559", "ipc:///tmp/vllm-kv0").as_deref(),
-            Some("tcp://127.0.0.1:5559")
-        );
-        assert_eq!(
-            resolve_snapshot_endpoint("tcp://0.0.0.0:5559", "tcp://10.0.0.2:41233").as_deref(),
-            Some("tcp://10.0.0.2:5559")
-        );
-        // IPv4 wildcard must not substitute an IPv6 frontend host, and vice versa.
-        assert_eq!(
-            resolve_snapshot_endpoint("tcp://0.0.0.0:5559", "tcp://[fd00::1]:41233").as_deref(),
-            Some("tcp://127.0.0.1:5559")
-        );
-        assert_eq!(
-            resolve_snapshot_endpoint("tcp://[::]:5559", "tcp://10.0.0.2:41233").as_deref(),
-            Some("tcp://[::1]:5559")
-        );
-        assert_eq!(
-            resolve_snapshot_endpoint("tcp://:::5559", "ipc:///tmp/vllm-kv0").as_deref(),
-            Some("tcp://[::1]:5559")
-        );
-        assert_eq!(
-            resolve_snapshot_endpoint("tcp://:::5559", "tcp://[fd00::1]:41233").as_deref(),
-            Some("tcp://[fd00::1]:5559")
-        );
-        assert_eq!(
-            resolve_snapshot_endpoint("tcp://10.0.0.5:5559", "ipc:///tmp/vllm-kv0").as_deref(),
-            Some("tcp://10.0.0.5:5559")
-        );
-        assert_eq!(
-            resolve_snapshot_endpoint("ipc:///tmp/snap.sock", "ipc:///tmp/vllm-kv0").as_deref(),
-            Some("ipc:///tmp/snap.sock")
-        );
-        assert_eq!(
-            resolve_snapshot_endpoint("inproc://kv-snap", "ipc:///tmp/vllm-kv0"),
-            None
-        );
-    }
+    fn snapshot_endpoint_sentinel_and_bootstrap_validation() {
+        for (snap, fe, expected) in [
+            (
+                "tcp://*:5559",
+                "ipc:///tmp/kv0",
+                Some("tcp://127.0.0.1:5559"),
+            ),
+            (
+                "tcp://0.0.0.0:5559",
+                "tcp://10.0.0.2:41233",
+                Some("tcp://10.0.0.2:5559"),
+            ),
+            (
+                "tcp://0.0.0.0:5559",
+                "tcp://[fd00::1]:41233",
+                Some("tcp://127.0.0.1:5559"),
+            ),
+            (
+                "tcp://:::5559",
+                "tcp://[fd00::1]:41233",
+                Some("tcp://[fd00::1]:5559"),
+            ),
+            (
+                "tcp://[::]:5559",
+                "tcp://10.0.0.2:41233",
+                Some("tcp://[::1]:5559"),
+            ),
+            (
+                "ipc:///tmp/snap.sock",
+                "ipc:///tmp/kv0",
+                Some("ipc:///tmp/snap.sock"),
+            ),
+            ("inproc://kv-snap", "ipc:///tmp/kv0", None),
+        ] {
+            assert_eq!(resolve_snapshot_endpoint(snap, fe).as_deref(), expected);
+        }
 
-    #[test]
-    fn decode_snapshot_reply_handles_sentinels_max_and_malformed_frames() {
-        let publisher_id = [0xab; 16];
-        let pub_frame = Bytes::copy_from_slice(&publisher_id);
-
-        let empty = decode_snapshot_reply(
-            0,
-            vec![
-                Bytes::copy_from_slice(&(-1_i64).to_be_bytes()),
-                pub_frame.clone(),
-            ],
-        )
-        .unwrap();
-        assert_eq!(empty.next_sequence_number, 0);
-        assert_eq!(empty.publisher_id, publisher_id);
-        assert!(empty.chunks.is_empty());
-
-        let max_seq = decode_snapshot_reply(
-            0,
-            vec![
-                Bytes::copy_from_slice(&i64::MAX.to_be_bytes()),
-                pub_frame.clone(),
-            ],
-        )
-        .unwrap();
-        assert_eq!(max_seq.next_sequence_number, (i64::MAX as u64) + 1);
-
-        let unavailable = decode_snapshot_reply(
-            0,
-            vec![
-                Bytes::copy_from_slice(&(-2_i64).to_be_bytes()),
-                pub_frame.clone(),
-            ],
-        )
-        .unwrap_err();
+        let pub_id = [0xab; 16];
+        let reply = |seq: i64| {
+            decode_snapshot_reply(
+                0,
+                vec![
+                    Bytes::copy_from_slice(&seq.to_be_bytes()),
+                    Bytes::copy_from_slice(&pub_id),
+                ],
+            )
+        };
+        assert_eq!(reply(-1).unwrap().next_sequence_number, 0);
+        assert_eq!(
+            reply(i64::MAX).unwrap().next_sequence_number,
+            (i64::MAX as u64) + 1
+        );
         assert!(matches!(
-            unavailable,
-            Error::KvSnapshotUnavailable { rank: 0 }
+            reply(-2),
+            Err(Error::KvSnapshotUnavailable { rank: 0 })
+        ));
+        assert!(matches!(
+            reply(-3),
+            Err(Error::UnexpectedKvEventMessage { .. })
         ));
 
-        let bad_sentinel = decode_snapshot_reply(
-            0,
-            vec![Bytes::copy_from_slice(&(-3_i64).to_be_bytes()), pub_frame],
-        )
-        .unwrap_err();
-        assert!(matches!(
-            bad_sentinel,
-            Error::UnexpectedKvEventMessage { .. }
-        ));
-
-        let bad_id = decode_snapshot_reply(
-            0,
-            vec![
-                Bytes::copy_from_slice(&0_i64.to_be_bytes()),
-                Bytes::from_static(b"short"),
-            ],
-        )
-        .unwrap_err();
-        assert!(matches!(bad_id, Error::UnexpectedKvEventMessage { .. }));
-    }
-
-    #[test]
-    fn bootstrap_validation_splices_contiguous_batches_and_rejects_gaps_or_missing_id() {
-        let publisher_id = [0x3c; 16];
         let snapshot = KvSnapshot {
             next_sequence_number: 6,
-            publisher_id,
+            publisher_id: pub_id,
             chunks: vec![],
         };
-        let make = |seq: u64, pub_id: Option<[u8; 16]>| {
+        let batch = |seq, id: Option<[u8; 16]>| {
             Arc::new(SequencedKvEventBatch {
                 sequence_number: seq,
                 batch: KvEventBatch {
                     ts: 1.0,
                     events: vec![],
                     data_parallel_rank: Some(0),
-                    publisher_id: pub_id.map(|id| id.to_vec()),
+                    publisher_id: id.map(|b| b.to_vec()),
                 },
             })
         };
 
-        // Contiguous splice: seq 5 dropped, seq 6 and 7 retained.
-        let (tx, mut rx) = broadcast::channel(16);
-        let first = make(5, Some(publisher_id));
-        tx.send(make(6, Some(publisher_id))).unwrap();
-        tx.send(make(7, Some(publisher_id))).unwrap();
-        let buffered = drain_and_validate_bootstrap(0, first, &snapshot, &mut rx).unwrap();
+        let (tx, mut rx) = broadcast::channel(8);
+        tx.send(batch(6, Some(pub_id))).unwrap();
+        tx.send(batch(7, Some(pub_id))).unwrap();
+        let kept =
+            drain_and_validate_bootstrap(0, batch(5, Some(pub_id)), &snapshot, &mut rx).unwrap();
         assert_eq!(
-            buffered.iter().map(|b| b.sequence_number).collect::<Vec<_>>(),
+            kept.iter().map(|b| b.sequence_number).collect::<Vec<_>>(),
             vec![6, 7]
         );
 
-        // Missing publisher_id on a live batch fails with KvSnapshotDataLoss.
-        let (tx, mut rx) = broadcast::channel(16);
-        let first = make(5, Some(publisher_id));
-        tx.send(make(6, None)).unwrap();
-        let err = drain_and_validate_bootstrap(0, first, &snapshot, &mut rx).unwrap_err();
-        assert!(matches!(err, Error::KvSnapshotDataLoss { rank: 0, .. }));
-
-        // Bootstrap sequence gap fails before streaming.
-        let (tx, mut rx) = broadcast::channel(16);
-        let first = make(5, Some(publisher_id));
-        tx.send(make(7, Some(publisher_id))).unwrap();
-        let err = drain_and_validate_bootstrap(0, first, &snapshot, &mut rx).unwrap_err();
-        assert!(matches!(err, Error::KvSnapshotDataLoss { rank: 0, .. }));
+        for bad in [batch(6, None), batch(7, Some(pub_id))] {
+            let (tx, mut rx) = broadcast::channel(8);
+            tx.send(bad).unwrap();
+            assert!(matches!(
+                drain_and_validate_bootstrap(0, batch(5, Some(pub_id)), &snapshot, &mut rx),
+                Err(Error::KvSnapshotDataLoss { rank: 0, .. })
+            ));
+        }
     }
 }

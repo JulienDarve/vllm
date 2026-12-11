@@ -98,7 +98,7 @@ fn kv_events_status(rank: u32, error: EngineCoreError) -> Status {
             error.as_report()
         )),
         EngineCoreError::KvSnapshotDataLoss { .. } => Status::data_loss(error.to_report_string()),
-        EngineCoreError::KvSnapshotUnavailable { .. } | EngineCoreError::KvSnapshotBusy { .. } => {
+        EngineCoreError::KvSnapshotUnavailable { .. } => {
             Status::unavailable(error.to_report_string())
         }
         error => Status::unavailable(format!(
