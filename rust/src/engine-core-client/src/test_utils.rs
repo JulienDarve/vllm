@@ -361,15 +361,25 @@ impl MockKvSnapshotRouter {
         Self { router, endpoint }
     }
 
-    /// Receive one REQ snapshot request and reply with `(seq, publisher_id, chunks)`.
-    pub async fn serve_once(&mut self, seq: i64, publisher_id: [u8; 16], chunks: &[KvEventBatch]) {
+    /// Receive one REQ snapshot request, returning its peer identity frame.
+    pub async fn recv_request(&mut self) -> Bytes {
         let request = self.router.recv().await.expect("recv snapshot request").into_vec();
         assert_eq!(request.len(), 3);
         assert!(request[1].is_empty());
         assert_eq!(request[2].as_ref(), b"snapshot");
+        request[0].clone()
+    }
 
+    /// Send a snapshot reply for a previously received `peer_id`.
+    pub async fn send_reply(
+        &mut self,
+        peer_id: Bytes,
+        seq: i64,
+        publisher_id: [u8; 16],
+        chunks: &[KvEventBatch],
+    ) {
         let mut reply = vec![
-            request[0].clone(),
+            peer_id,
             Bytes::new(),
             Bytes::copy_from_slice(&seq.to_be_bytes()),
             Bytes::copy_from_slice(&publisher_id),
@@ -380,5 +390,11 @@ impl MockKvSnapshotRouter {
         }
         let message = ZmqMessage::try_from(reply).expect("snapshot reply frames");
         self.router.send(message).await.expect("send snapshot reply");
+    }
+
+    /// Receive one REQ snapshot request and reply with `(seq, publisher_id, chunks)`.
+    pub async fn serve_once(&mut self, seq: i64, publisher_id: [u8; 16], chunks: &[KvEventBatch]) {
+        let peer_id = self.recv_request().await;
+        self.send_reply(peer_id, seq, publisher_id, chunks).await;
     }
 }

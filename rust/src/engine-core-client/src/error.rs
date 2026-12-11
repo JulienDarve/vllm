@@ -84,6 +84,10 @@ pub enum Error {
     KvSnapshotsNotEnabled { rank: u32 },
     #[error("KV snapshots are unavailable on data parallel rank {rank}")]
     KvSnapshotUnavailable { rank: u32 },
+    #[error("KV snapshot slot for data parallel rank {rank} is busy")]
+    KvSnapshotBusy { rank: u32 },
+    #[error("KV snapshot stream lost continuity on data parallel rank {rank}: {message}")]
+    KvSnapshotDataLoss { rank: u32, message: String },
     #[error("engine-core output dispatcher closed: {message}")]
     DispatcherClosed { message: String },
     #[error("engine-core client is closed: {message}")]

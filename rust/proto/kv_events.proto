@@ -21,20 +21,24 @@ service KvEvents {
   // snapshot recorder (`KVEventsConfig.snapshot_endpoint`) and streams its
   // chunks as `snapshot_blocks`, followed by one `snapshot_end`, then every
   // live `batch` from `snapshot_end.next_sequence_number` on with no gap.
-  // If a batch after the snapshot is lost, the subscriber falls behind, or the
-  // engine's publisher restarts, the server ends the stream with DATA_LOSS so
-  // the client can reopen with `start.snapshot`.
+  // While idle with snapshots enabled, the engine emits empty `batch`
+  // heartbeats (~1 s) that advance `sequence_number`. If a batch after the
+  // snapshot is lost, the subscriber falls behind, or the engine's publisher
+  // restarts, the server ends the stream with DATA_LOSS so the client can
+  // reopen with `start.snapshot`.
   //
   // Each response is one message, however large; raise the client's receive
   // limit above gRPC's default 4 MiB for long prompts.
   //
   // INVALID_ARGUMENT: the rank is not connected to this server.
   // FAILED_PRECONDITION: the engine does not publish KV cache events, or, with
-  //   `start.snapshot`, `snapshot_endpoint` is not configured.
+  //   `start.snapshot`, no connectable `snapshot_endpoint` (`tcp://` or
+  //   `ipc://`) is configured.
   // UNAVAILABLE: the engine's publisher or snapshot recorder did not answer,
-  //   returned unavailable, or the server is shutting down.
-  // DATA_LOSS: with `start.snapshot`, a batch after the snapshot was lost or
-  //   the publisher restarted.
+  //   returned unavailable, another snapshot for this rank held the slot past
+  //   its wait timeout, or the server is shutting down.
+  // DATA_LOSS: with `start.snapshot`, a batch during or after the snapshot
+  //   was lost or the publisher identity was missing or changed.
   rpc SubscribeKvEvents (SubscribeKvEventsRequest) returns (stream SubscribeKvEventsResponse) {}
 }
 
@@ -68,7 +72,9 @@ message KvSnapshotEnd {
   // The first batch the snapshot does not include, and the next `batch` on
   // the stream.
   uint64 next_sequence_number = 1;
-  // False when the snapshot may lack blocks the cache holds.
+  // False when a snapshot backend detects missing blocks. EngineCore's
+  // snapshot recorder is best-effort and reports no completeness bit, so it
+  // always sets `complete = true` even when unrebuildable blocks were omitted.
   bool complete = 2;
 }
 

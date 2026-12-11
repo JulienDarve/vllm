@@ -8,6 +8,7 @@ use thiserror_ext::AsReport as _;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use tonic::{Code, Request, Response, Status};
+use vllm_engine_core_client::kv_events::connectable_snapshot_endpoint;
 use vllm_engine_core_client::protocol::handshake::EngineCoreReadyResponse;
 use vllm_engine_core_client::protocol::utility::{PauseMode as EnginePauseMode, SleepLevel};
 use vllm_engine_core_client::{EngineCoreClient, Error as EngineCoreClientError};
@@ -598,7 +599,7 @@ pub(super) fn kv_event_sources(response: &EngineCoreReadyResponse) -> Vec<pb::Kv
         return Vec::new();
     }
 
-    let has_snapshot = config.snapshot_endpoint.as_deref().is_some_and(|s| !s.is_empty());
+    let has_snapshot = connectable_snapshot_endpoint(config).is_some();
     let mut sources = vec![pb::KvEventSource {
         transport: "zmq".to_string(),
         endpoint: config.endpoint.clone(),

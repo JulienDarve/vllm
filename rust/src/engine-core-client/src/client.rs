@@ -11,6 +11,7 @@ use itertools::Itertools;
 use serde::Serialize;
 use serde_json::Value as JsonValue;
 use tokio::sync::{Mutex, broadcast, mpsc};
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, info, trace};
 
@@ -18,7 +19,7 @@ use crate::client::imp::{ClientInner, run_abort_loop, run_output_dispatcher_loop
 use crate::client::readiness::{RecheckGuard, run_readiness_loop};
 use crate::coordinator::CoordinatorHandle;
 use crate::error::{Error, Result, bail_invalid_client_config};
-use crate::kv_events::{KvEventRelays, KvSnapshot, SequencedKvEventBatch};
+use crate::kv_events::{KvEventRelays, KvSnapshotSubscription, SequencedKvEventBatch};
 use crate::metrics::EngineSleepState;
 use crate::prompt_block_hasher::PromptBlockHasher;
 use crate::protocol::dtype::ModelDtype;
@@ -603,16 +604,15 @@ impl EngineCoreClient {
             .await
     }
 
-    /// Check whether KV snapshots are enabled for a data-parallel rank.
-    pub fn check_kv_snapshot_enabled(&self, data_parallel_rank: u32) -> Result<()> {
-        self.kv_event_relays.check_snapshot_enabled(data_parallel_rank)
-    }
-
-    /// Request a KV cache snapshot from the engine of a data-parallel rank via
-    /// its configured `snapshot_endpoint`.
-    pub async fn get_kv_snapshot(&self, data_parallel_rank: u32) -> Result<KvSnapshot> {
+    /// Subscribe to `data_parallel_rank`'s KV event stream starting from a
+    /// snapshot fetched from the engine's configured `snapshot_endpoint`.
+    pub async fn subscribe_kv_events_with_snapshot(
+        &self,
+        data_parallel_rank: u32,
+        shutdown: &CancellationToken,
+    ) -> Result<KvSnapshotSubscription> {
         (self.kv_event_relays)
-            .get_snapshot(data_parallel_rank, self.runtime.handle())
+            .subscribe_with_snapshot(data_parallel_rank, self.runtime.handle(), shutdown)
             .await
     }
 

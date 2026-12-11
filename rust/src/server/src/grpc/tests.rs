@@ -3654,6 +3654,12 @@ fn kv_event_sources_expose_the_zmq_publisher_and_this_frontends_stream() {
     assert_eq!(zmq.snapshot_endpoint, "tcp://10.0.0.2:5561");
     assert!(!zmq.grpc_snapshot);
     assert!(grpc.grpc_snapshot);
+
+    // `inproc://` cannot cross processes, so gRPC snapshots must stay disabled.
+    let config = ready.kv_events_config.as_mut().unwrap();
+    config.snapshot_endpoint = Some("inproc://kv-snap".to_string());
+    let [_, grpc] = kv_event_sources(&ready).try_into().expect("both sources");
+    assert!(!grpc.grpc_snapshot);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4347,6 +4353,111 @@ async fn kv_snapshot_ends_with_data_loss_on_publisher_restart() {
 
     let restarted = stream.next().await.unwrap().err().unwrap();
     assert_eq!(restarted.code(), Code::DataLoss);
+    snap_server.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kv_snapshot_splices_in_flight_batches_and_rejects_bootstrap_gap_before_streaming() {
+    use pb::kv_events_server::KvEvents as _;
+    use pb::subscribe_kv_events_request::Start;
+    use pb::subscribe_kv_events_response::Item;
+    use vllm_engine_core_client::test_utils::MockKvSnapshotRouter;
+
+    let ipc = IpcNamespace::new().expect("create ipc namespace");
+    let mut publisher = MockKvEventPublisher::bind(&ipc).await;
+    let mut snapshot_router = MockKvSnapshotRouter::bind(&ipc).await;
+    let mut config = publisher.config.clone();
+    config.snapshot_endpoint = Some(snapshot_router.endpoint.clone());
+    let (service, _engine_task) = kv_events_service(Some(config)).await;
+
+    let mut warmup = subscribe_kv_events(&service).await.unwrap();
+    publish_kv_events_until_received(&mut publisher, 0, &mut warmup).await;
+    drop(warmup);
+
+    let publisher_id = [0x44; 16];
+    let mut hb = kv_event_batch(vec![]);
+    hb.publisher_id = Some(publisher_id.to_vec());
+
+    let (req_seen_tx, req_seen_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let (gap_seen_tx, gap_seen_rx) = tokio::sync::oneshot::channel();
+    let (gap_release_tx, gap_release_rx) = tokio::sync::oneshot::channel();
+    let snap_server = tokio::spawn(async move {
+        let peer = snapshot_router.recv_request().await;
+        req_seen_tx.send(()).unwrap();
+        release_rx.await.unwrap();
+        snapshot_router.send_reply(peer, 5, publisher_id, &[]).await;
+
+        let peer = snapshot_router.recv_request().await;
+        gap_seen_tx.send(()).unwrap();
+        gap_release_rx.await.unwrap();
+        snapshot_router.send_reply(peer, 10, publisher_id, &[]).await;
+    });
+
+    let snapshot_req = || {
+        Request::new(pb::SubscribeKvEventsRequest {
+            data_parallel_rank: 0,
+            start: Some(Start::Snapshot(pb::KvSnapshotStart {})),
+        })
+    };
+
+    // Case 1: seq 6 arrives while snapshot (through seq 5) is in flight; spliced right after SnapshotEnd.
+    let subscribe_fut = service.subscribe_kv_events(snapshot_req());
+    tokio::pin!(subscribe_fut);
+    let mut req_seen_rx = req_seen_rx;
+    loop {
+        tokio::select! {
+            res = &mut subscribe_fut => panic!("subscribe finished before snapshot reply: {:?}", res.err()),
+            _ = &mut req_seen_rx => break,
+            _ = tokio::time::sleep(Duration::from_millis(10)) => {
+                publisher.publish(5, &hb).await;
+            }
+        }
+    }
+    publisher.publish(6, &hb).await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    release_tx.send(()).unwrap();
+
+    let mut stream = subscribe_fut.await.unwrap().into_inner();
+    assert_eq!(
+        stream.next().await.unwrap().unwrap().item.unwrap(),
+        Item::SnapshotEnd(pb::KvSnapshotEnd {
+            next_sequence_number: 6,
+            complete: true,
+        })
+    );
+    let Item::Batch(batch6) = stream.next().await.unwrap().unwrap().item.unwrap() else {
+        panic!("expected buffered batch 6");
+    };
+    assert_eq!(batch6.sequence_number, 6);
+
+    // Missing publisher_id on a subsequent live batch ends the stream with DATA_LOSS.
+    publisher.publish(7, &kv_event_batch(vec![])).await;
+    assert_eq!(
+        stream.next().await.unwrap().err().unwrap().code(),
+        Code::DataLoss
+    );
+    drop(stream);
+
+    // Case 2: gap (seq 12 instead of 11) arrives while snapshot (through seq 10) is in flight;
+    // subscribe_kv_events fails with DATA_LOSS before returning a stream.
+    let subscribe_fut = service.subscribe_kv_events(snapshot_req());
+    tokio::pin!(subscribe_fut);
+    let mut gap_seen_rx = gap_seen_rx;
+    loop {
+        tokio::select! {
+            res = &mut subscribe_fut => panic!("subscribe finished before snapshot reply: {:?}", res.err()),
+            _ = &mut gap_seen_rx => break,
+            _ = tokio::time::sleep(Duration::from_millis(10)) => {
+                publisher.publish(10, &hb).await;
+            }
+        }
+    }
+    publisher.publish(12, &hb).await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    gap_release_tx.send(()).unwrap();
+    assert_eq!(subscribe_fut.await.err().unwrap().code(), Code::DataLoss);
+
     snap_server.await.unwrap();
 }
 
