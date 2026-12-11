@@ -81,9 +81,15 @@ and TCP on each engine's own node otherwise (under
 `VLLM_USE_RUST_FRONTEND=1 vllm serve`, only for the engines on other nodes).
 `Control.GetKvEventSources` lists the stream as a source with transport `grpc`.
 
-The stream carries live batches only, from the next one the engine publishes;
-the frontend keeps no history and does not replay. As with a ZMQ subscriber, a
-gap in the sequence numbers means batches were lost.
+The stream carries live batches when `start` is unset; the frontend keeps no
+history and does not replay. When the engine configures
+`KVEventsConfig.snapshot_endpoint`, `Control.GetKvEventSources` sets
+`grpc_snapshot = true` on the `grpc` source and `SubscribeKvEvents` with
+`start.snapshot` forwards a snapshot request to the engine's snapshot recorder,
+streaming `snapshot_blocks`, `snapshot_end`, and contiguous live `batch`es
+(ending with `DATA_LOSS` on any gap or publisher restart). As with a ZMQ
+subscriber, a gap in the sequence numbers on a live-only stream means batches
+were lost.
 
 Each batch is one gRPC message. Requests that set `kv_cache_report_mode=full`
 can produce batches above the 4 MiB that gRPC clients accept by default, so

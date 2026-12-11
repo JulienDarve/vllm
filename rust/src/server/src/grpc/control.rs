@@ -598,6 +598,7 @@ pub(super) fn kv_event_sources(response: &EngineCoreReadyResponse) -> Vec<pb::Kv
         return Vec::new();
     }
 
+    let has_snapshot = config.snapshot_endpoint.as_deref().is_some_and(|s| !s.is_empty());
     let mut sources = vec![pb::KvEventSource {
         transport: "zmq".to_string(),
         endpoint: config.endpoint.clone(),
@@ -610,6 +611,7 @@ pub(super) fn kv_event_sources(response: &EngineCoreReadyResponse) -> Vec<pb::Kv
         hwm: config.hwm,
         max_queue_size: config.max_queue_size,
         snapshot_endpoint: config.snapshot_endpoint.clone().unwrap_or_default(),
+        grpc_snapshot: false,
     }];
     if config.frontend_endpoint.is_some() {
         sources.push(pb::KvEventSource {
@@ -617,6 +619,7 @@ pub(super) fn kv_event_sources(response: &EngineCoreReadyResponse) -> Vec<pb::Kv
             data_parallel_rank: Some(response.data_parallel_rank),
             encoding: "protobuf".to_string(),
             schema_version: 1,
+            grpc_snapshot: has_snapshot,
             ..Default::default()
         });
     }
