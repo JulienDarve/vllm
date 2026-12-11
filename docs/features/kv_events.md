@@ -15,9 +15,12 @@ vllm serve Qwen/Qwen3-0.6B --enable-prefix-caching \
 Give each service its own endpoint. TCP ports are offset by the data-parallel
 rank, and `tcp://*:0` picks a free port. The `/kv_event_sources` route and the
 Rust frontend's `GetKvEventSources` gRPC call report each rank's addresses,
-including `snapshot_endpoint`. If the snapshot socket cannot bind, the publisher
-fails to start, so the server never advertises a snapshot address that does not
-work.
+including `snapshot_endpoint`. For connectable endpoints (`tcp://` or `ipc://`),
+`GetKvEventSources` also sets `grpc_snapshot = true` on the `grpc` source and
+`KvEvents.SubscribeKvEvents` with `start.snapshot` streams the engine's snapshot
+followed by contiguous live batches over gRPC. If the snapshot socket cannot
+bind, the publisher fails to start, so the server never advertises a snapshot
+address that does not work.
 
 To try it, run the example subscriber:
 
